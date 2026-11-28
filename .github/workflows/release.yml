@@ -68,7 +68,14 @@ jobs:
           KDOWN_KEY_PASSWORD: ${{ secrets.KDOWN_KEY_PASSWORD }}
         run: bash scripts/build-android.sh :app:testDebugUnitTest :app:assembleRelease
       - name: 验证发行 APK
-        run: python3 scripts/verify-apk.py app/build/outputs/apk/release/app-release.apk
+        run: |
+          python3 scripts/verify-apk.py app/build/outputs/apk/release/app-release.apk
+          python3 scripts/verify-optimization.py
+      - name: 保留崩溃还原与优化报告
+        uses: actions/upload-artifact@v4
+        with:
+          name: KDown-${{ steps.version.outputs.version }}-r8-reports
+          path: app/build/outputs/mapping/release/
       - name: 整理唯一安装包
         env:
           VERSION: ${{ steps.version.outputs.version }}

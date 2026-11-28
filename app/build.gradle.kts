@@ -41,14 +41,14 @@ android {
         applicationId = "dev.kdown.android"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         testProguardFiles("test-proguard-rules.pro")
 
         ndk {
             // 作者: long
-            // Kotlin 迁移预览先锁定 arm64，避免在验证阶段重新引入旧架构的 native 体积。
+            // 正式安装包仅提供 arm64，避免把未验收的架构和重复 native 库带入发行包。
             abiFilters += "arm64-v8a"
         }
     }
@@ -66,6 +66,7 @@ android {
 
     buildTypes {
         release {
+            // 作者: long；正式包同时优化代码和资源，JNI 入口由最小 keep 规则保留，不能为减包破坏 Rust 调用。
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -76,7 +77,7 @@ android {
         }
 
         // 作者: long
-        // releaseTest 复用正式 Release 的 R8/资源收缩规则，但保持可调试并使用独立包名，
+        // releaseTest 复用正式 Release 的 R8/资源收缩规则，使用独立包名和测试保留规则，
         // 这样可以在不覆盖用户安装的 Release APK 的情况下运行 connected instrumentation，
         // 直接验证混淆后的 JNI、队列和协议入口，而不是把 Debug 测试 APK 强行套到 Release 包上。
         create("releaseTest") {

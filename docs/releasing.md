@@ -13,11 +13,14 @@ python3 scripts/generate-notices.py
 KDOWN_SIGNING_PROPERTIES=/private/path/key.properties \
   bash scripts/build-android.sh :app:testDebugUnitTest :app:assembleRelease
 python3 scripts/verify-apk.py app/build/outputs/apk/release/app-release.apk
+python3 scripts/verify-optimization.py
 ```
 
 证书公开指纹位于 `docs/signing-certificate.sha256`；私钥和密码在仓库外保存，禁止提交。首次自建项目可使用 `scripts/create-signing-key.py --directory <新的私有目录>`，它拒绝覆盖已有目录。官方后续版本始终复用原签名，否则不能覆盖升级。
 
 APK 验证包含包名、版本、arm64 单架构、release 非调试、签名指纹、全部 native ELF/ZIP 16KB 对齐、18 个 Rust JNI 入口，及不存在旧引擎/Flutter 重复库。
+
+R8 已在 1.0.0 开启；1.0.1 显式启用 full mode，并增加优化产物门禁。`verify-optimization.py` 核对当前 APK 版本、优化配置、实际混淆映射、裁剪类和未使用资源报告。发布时保留 `app/build/outputs/mapping/release/` 用于崩溃还原；云端存为 workflow artifact，不增加公开 Release 的附件数量。
 
 ## 真机专项
 

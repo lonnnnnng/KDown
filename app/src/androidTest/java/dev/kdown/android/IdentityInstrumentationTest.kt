@@ -16,7 +16,7 @@ class IdentityInstrumentationTest {
         assertTrue(context.packageName in setOf("dev.kdown.android", "dev.kdown.android.releaseTest"))
         assertEquals("KDown", context.applicationInfo.loadLabel(context.packageManager).toString())
         assertTrue(RustCoreBridge.loadError, RustCoreBridge.isLoaded)
-        assertEquals("1.0.0", RustCoreBridge.version())
+        assertEquals(context.packageManager.getPackageInfo(context.packageName, 0).versionName, RustCoreBridge.version())
         assertEquals("1", RustCoreBridge.abi())
         val cases = listOf(
             "http://example.com/a" to "http", "https://example.com/a" to "https",

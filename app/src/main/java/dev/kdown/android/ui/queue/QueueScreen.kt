@@ -133,7 +133,7 @@ internal fun QueueScreen(state: NativeUiState, model: NativeViewModel, onTaskOri
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Text("KDown", fontSize = 24.sp, fontWeight = FontWeight.Normal, color = FluxPalette.textPrimary)
+                Text(androidx.compose.ui.res.stringResource(R.string.app_name), fontSize = 24.sp, fontWeight = FontWeight.Normal, color = FluxPalette.textPrimary)
             }
             IconButton(
                 onClick = { confirmClearFinished = true },
