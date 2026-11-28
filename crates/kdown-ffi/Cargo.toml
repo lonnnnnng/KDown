@@ -1,0 +1,23 @@
+[package]
+name = "kdown-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# 作者: long
+# JNI 需要在目标平台自包含 OpenSSL，统一向 core 转发开关。
+vendored-openssl = ["kdown-core/vendored-openssl"]
+
+[lib]
+name = "kdown_ffi"
+# 作者: long
+# Kotlin JNI 静态链接桥接层，只产出 rlib，避免重复打包整套下载引擎。
+crate-type = ["rlib"]
+
+[dependencies]
+kdown-core = { path = "../kdown-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

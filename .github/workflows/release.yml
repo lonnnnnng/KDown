@@ -1,0 +1,89 @@
+name: 手动构建与发布 KDown
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 发布所选版本标签对应的正式 Release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kdown-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: android-actions/setup-android@v3
+      - name: 准备 SDK 和 NDK
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+      - name: 准备 cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: 配置独立签名
+        env:
+          KDOWN_KEYSTORE_BASE64: ${{ secrets.KDOWN_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$KDOWN_KEYSTORE_BASE64"
+          printf '%s' "$KDOWN_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/kdown-release.p12"
+          chmod 600 "$RUNNER_TEMP/kdown-release.p12"
+      - name: 验证版本与发布目标
+        id: version
+        env:
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          version = re.search(r'versionName = "([^"]+)"', pathlib.Path('app/build.gradle.kts').read_text()).group(1)
+          assert re.fullmatch(r'\d+\.\d+\.\d+', version)
+          if os.environ['PUBLISH'] == 'true':
+              assert os.environ['GITHUB_REF'] == 'refs/tags/v' + version, '发布必须从对应版本标签手动触发'
+              assert pathlib.Path(f'docs/releases/{version}.md').is_file()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('version=' + version + '\n')
+          PY
+      - name: Rust 回归
+        run: cargo test --locked -p kdown-core -p kdown-ffi --features vendored-openssl
+      - name: 构建签名 Release 与单测
+        env:
+          KDOWN_KEYSTORE_FILE: ${{ runner.temp }}/kdown-release.p12
+          KDOWN_STORE_PASSWORD: ${{ secrets.KDOWN_STORE_PASSWORD }}
+          KDOWN_KEY_ALIAS: kdown-release
+          KDOWN_KEY_PASSWORD: ${{ secrets.KDOWN_KEY_PASSWORD }}
+        run: bash scripts/build-android.sh :app:testDebugUnitTest :app:assembleRelease
+      - name: 验证发行 APK
+        run: python3 scripts/verify-apk.py app/build/outputs/apk/release/app-release.apk
+      - name: 整理唯一安装包
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/KDown-$VERSION-android-arm64-v8a.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KDown-${{ steps.version.outputs.version }}-android-arm64-v8a
+          path: dist/*.apk
+      - name: 发布正式版
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: >-
+          gh release create "v$VERSION" "dist/KDown-$VERSION-android-arm64-v8a.apk"
+          --verify-tag --title "KDown $VERSION" --notes-file "docs/releases/$VERSION.md" --latest

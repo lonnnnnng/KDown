@@ -1,0 +1,5 @@
+# 作者: long；密钥放在仓库之外，正式发布必须长期使用同一签名。
+storeFile=/absolute/path/to/kdown-release.p12
+storePassword=REPLACE_WITH_PRIVATE_PASSWORD
+keyAlias=kdown-release
+keyPassword=REPLACE_WITH_PRIVATE_PASSWORD

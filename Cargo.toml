@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    "crates/kdown-core",
+    "crates/kdown-ffi",
+    "crates/kdown-android",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+version = "1.0.0"
+
+# 作者: long
+# 保留吞吐优先的优化等级和 panic 展开行为，避免为了减包改变 FFI 错误恢复；链接阶段合并重复代码。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[workspace.dependencies]
+aes = "0.8.4"
+anyhow = "1.0.100"
+cbc = { version = "0.1.2", features = ["alloc"] }
+futures-util = "0.3.31"
+keyring = "4.2.0"
+librqbit-bencode = { version = "3.1", default-features = false, features = ["sha1-ring"] }
+librqbit = { version = "8.1.1", default-features = false, features = ["rust-tls"] }
+libc = "0.2"
+jni = "0.21.1"
+m3u8-rs = "6.0.0"
+open = "5.3.5"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls", "stream"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+sha2 = "0.10.9"
+smb2 = "0.11.2"
+ssh2 = "0.9.5"
+suppaftp = { version = "11.0.0", features = ["tokio", "tokio-rustls-ring", "deprecated"] }
+thiserror = "2.0.17"
+tokio = { version = "1.48.0", features = ["fs", "io-util", "macros", "rt-multi-thread"] }
+url = "2.5.7"
+uuid = { version = "1.18.1", features = ["v4", "serde"] }
+webpki-roots = "1.0.7"
+tempfile = "3.23.0"

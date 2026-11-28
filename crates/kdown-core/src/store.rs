@@ -1,0 +1,882 @@
+use crate::{DownloadRequest, DownloadState, DownloadTask};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+#[cfg(target_os = "android")]
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::Duration;
+use tempfile::NamedTempFile;
+use thiserror::Error;
+use tokio::fs;
+use tokio::sync::Mutex;
+
+static TASK_STORE_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// 当前 Rust canonical 队列文件格式版本；v1 只缺少 tombstone 字段，仍兼容读取。
+pub const TASK_STORE_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Error)]
+pub enum TaskStoreError {
+    #[error("task `{0}` was not found")]
+    NotFound(String),
+    #[error("任务队列存储失败，请检查应用数据目录的剩余空间和写入权限：{0}")]
+    Io(#[from] std::io::Error),
+    #[error("任务队列数据损坏，无法读取：{0}")]
+    Json(#[from] serde_json::Error),
+    #[error("任务队列格式版本 {0} 高于当前支持版本 {TASK_STORE_SCHEMA_VERSION}")]
+    UnsupportedSchemaVersion(u32),
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskStore {
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskStoreFile {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    tasks: Vec<DownloadTask>,
+    /// 删除时间戳用于阻止迟到的 native 运行句柄把已删除任务重新写回队列。
+    #[serde(default)]
+    deleted_task_ids: BTreeMap<String, u128>,
+}
+
+impl Default for TaskStoreFile {
+    fn default() -> Self {
+        Self {
+            schema_version: TASK_STORE_SCHEMA_VERSION,
+            tasks: Vec::new(),
+            deleted_task_ids: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_schema_version() -> u32 {
+    TASK_STORE_SCHEMA_VERSION
+}
+
+impl TaskStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub async fn list(&self) -> Result<Vec<DownloadTask>, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        Ok(self.read_file().await?.tasks)
+    }
+
+    pub async fn enqueue(&self, request: DownloadRequest) -> Result<DownloadTask, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        let _process_guard = self.lock_for_write().await?;
+        let mut file = self.read_file().await?;
+        let task = DownloadTask::from_request(request);
+        file.tasks.insert(0, task.clone());
+        self.write_file(&file).await?;
+        Ok(task)
+    }
+
+    pub async fn upsert(&self, task: DownloadTask) -> Result<DownloadTask, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        let _process_guard = self.lock_for_write().await?;
+        let mut file = self.read_file().await?;
+        // 作者: long
+        // 迟到的运行句柄可能携带删除前的旧快照；只有明确晚于 tombstone 的新任务才允许复用同一 ID。
+        if let Some(deleted_at) = file.deleted_task_ids.get(&task.id).copied() {
+            if task.updated_at_ms <= deleted_at {
+                return Ok(task);
+            }
+            file.deleted_task_ids.remove(&task.id);
+        }
+        if let Some(existing) = file
+            .tasks
+            .iter_mut()
+            .find(|candidate| candidate.id == task.id)
+        {
+            // 作者: long
+            // Flutter 轮询和 Rust 下载线程可能同时回写同一任务；旧快照只能被丢弃，
+            // 否则 queued/paused 会覆盖刚落盘的 running/finished，进度线程会误判为取消。
+            if task.updated_at_ms < existing.updated_at_ms {
+                return Ok(existing.clone());
+            }
+            *existing = task.clone();
+        } else {
+            file.tasks.insert(0, task.clone());
+        }
+        self.write_file(&file).await?;
+        Ok(task)
+    }
+
+    pub async fn update(&self, task: DownloadTask) -> Result<DownloadTask, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        let _process_guard = self.lock_for_write().await?;
+        let mut file = self.read_file().await?;
+        let Some(existing) = file
+            .tasks
+            .iter_mut()
+            .find(|candidate| candidate.id == task.id)
+        else {
+            return Err(TaskStoreError::NotFound(task.id));
+        };
+        *existing = task.clone();
+        self.write_file(&file).await?;
+        Ok(task)
+    }
+
+    pub async fn set_state(
+        &self,
+        id: &str,
+        state: DownloadState,
+    ) -> Result<DownloadTask, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        let _process_guard = self.lock_for_write().await?;
+        let mut file = self.read_file().await?;
+        let Some(task) = file.tasks.iter_mut().find(|candidate| candidate.id == id) else {
+            return Err(TaskStoreError::NotFound(id.to_string()));
+        };
+        task.set_state(state);
+        let updated = task.clone();
+        self.write_file(&file).await?;
+        Ok(updated)
+    }
+
+    pub async fn set_progress_if_running(
+        &self,
+        id: &str,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        current_speed_bytes_per_second: u64,
+    ) -> Result<Option<DownloadTask>, TaskStoreError> {
+        self.set_progress_if_running_with_hls(
+            id,
+            downloaded_bytes,
+            total_bytes,
+            current_speed_bytes_per_second,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub async fn set_progress_if_running_with_hls(
+        &self,
+        id: &str,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        current_speed_bytes_per_second: u64,
+        hls_segments_written: Option<usize>,
+        hls_segments_total: Option<usize>,
+    ) -> Result<Option<DownloadTask>, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        let _process_guard = self.lock_for_write().await?;
+        let mut file = self.read_file().await?;
+        let Some(task) = file.tasks.iter_mut().find(|candidate| candidate.id == id) else {
+            return Err(TaskStoreError::NotFound(id.to_string()));
+        };
+        if task.state != DownloadState::Running {
+            return Ok(None);
+        }
+
+        task.set_progress_with_hls(
+            downloaded_bytes,
+            total_bytes,
+            current_speed_bytes_per_second,
+            hls_segments_written,
+            hls_segments_total,
+        );
+        let updated = task.clone();
+        self.write_file(&file).await?;
+        Ok(Some(updated))
+    }
+
+    pub async fn remove(&self, id: &str) -> Result<DownloadTask, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        let _process_guard = self.lock_for_write().await?;
+        let mut file = self.read_file().await?;
+        let removed = file
+            .tasks
+            .iter()
+            .position(|candidate| candidate.id == id)
+            .map(|index| file.tasks.remove(index));
+        // 作者: long
+        // 即使任务已经被迟到写回删除，也要持久化 tombstone；下一次 upsert 会先检查它，避免删除操作失效。
+        file.deleted_task_ids.insert(id.to_string(), now_ms());
+        self.write_file(&file).await?;
+        removed.ok_or_else(|| TaskStoreError::NotFound(id.to_string()))
+    }
+
+    pub async fn get(&self, id: &str) -> Result<DownloadTask, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        self.read_file()
+            .await?
+            .tasks
+            .into_iter()
+            .find(|task| task.id == id)
+            .ok_or_else(|| TaskStoreError::NotFound(id.to_string()))
+    }
+
+    pub async fn recover_stale_running(
+        &self,
+        max_age: Duration,
+    ) -> Result<Vec<DownloadTask>, TaskStoreError> {
+        self.recover_running(Some(max_age)).await
+    }
+
+    pub async fn recover_interrupted_running(&self) -> Result<Vec<DownloadTask>, TaskStoreError> {
+        self.recover_running(None).await
+    }
+
+    async fn recover_running(
+        &self,
+        minimum_age: Option<Duration>,
+    ) -> Result<Vec<DownloadTask>, TaskStoreError> {
+        let _guard = TASK_STORE_WRITE_LOCK.lock().await;
+        let _process_guard = self.lock_for_write().await?;
+        let mut file = self.read_file().await?;
+        let now = now_ms();
+        let mut recovered = Vec::new();
+
+        for task in &mut file.tasks {
+            if task.state != DownloadState::Running {
+                continue;
+            }
+            if minimum_age.is_some_and(|minimum_age| {
+                now.saturating_sub(task.updated_at_ms) < minimum_age.as_millis()
+            }) {
+                continue;
+            }
+
+            task.pause_after_interruption();
+            recovered.push(task.clone());
+        }
+
+        if !recovered.is_empty() {
+            self.write_file(&file).await?;
+        }
+
+        Ok(recovered)
+    }
+
+    async fn lock_for_write(&self) -> Result<std::fs::File, TaskStoreError> {
+        let mut lock_path = self.path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
+        // 作者: long
+        // 原子替换只避免半截 JSON，不能防止多个 CLI 用旧快照覆盖彼此的增删改。
+        // 锁定长期保留的旁路文件，避免 queue.json 被替换后锁仍落在旧文件上；退出进程自动释放锁。
+        // 获取系统锁可能等待其他进程，放到阻塞线程池，避免阻塞下载和取消处理的异步执行器。
+        let guard = tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+            if let Some(parent) = lock_path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+            lock_store_file(&file)?;
+            Ok(file)
+        })
+        .await
+        .map_err(|error| std::io::Error::other(format!("task store lock failed: {error}")))??;
+        Ok(guard)
+    }
+
+    async fn read_file(&self) -> Result<TaskStoreFile, TaskStoreError> {
+        if !self.path.exists() {
+            if let Some(legacy_path) = legacy_default_store_path_for(&self.path)
+                && legacy_path.exists()
+            {
+                return read_store_file(&legacy_path).await;
+            }
+            return Ok(TaskStoreFile::default());
+        }
+
+        read_store_file(&self.path).await
+    }
+
+    async fn write_file(&self, file: &TaskStoreFile) -> Result<(), TaskStoreError> {
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+
+        let bytes = serde_json::to_vec_pretty(file)?;
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || persist_atomically(&path, &bytes))
+            .await
+            .map_err(|error| {
+                std::io::Error::other(format!("task store write failed: {error}"))
+            })??;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+fn lock_store_file(file: &std::fs::File) -> std::io::Result<()> {
+    // 作者: long
+    // Android 的标准库文件锁会返回 Unsupported；用同一个旁路锁文件调用系统 flock，
+    // 保留多进程队列写入互斥，文件关闭时由内核自动释放锁。
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn lock_store_file(file: &std::fs::File) -> std::io::Result<()> {
+    file.lock()
+}
+
+fn persist_atomically(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut temp_file = NamedTempFile::new_in(parent)?;
+    temp_file.write_all(bytes)?;
+    temp_file.flush()?;
+    temp_file.as_file().sync_all()?;
+    temp_file
+        .persist(path)
+        .map_err(|error| std::io::Error::new(error.error.kind(), error.error))?;
+    Ok(())
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default()
+}
+
+pub fn default_store_path() -> PathBuf {
+    default_store_path_from_env(
+        env_path("XDG_DATA_HOME"),
+        env_home_path(),
+        env_path("APPDATA"),
+    )
+}
+
+async fn read_store_file(path: &Path) -> Result<TaskStoreFile, TaskStoreError> {
+    let bytes = fs::read(path).await?;
+    if bytes.is_empty() {
+        return Ok(TaskStoreFile::default());
+    }
+
+    let mut file: TaskStoreFile = serde_json::from_slice(&bytes)?;
+    // 作者: long
+    // 旧版队列没有 schema_version，serde 已按当前兼容版本补齐；显式未来版本则必须阻断读写，
+    // 避免新字段被旧程序静默丢弃后覆盖用户任务。
+    if file.schema_version > TASK_STORE_SCHEMA_VERSION {
+        return Err(TaskStoreError::UnsupportedSchemaVersion(
+            file.schema_version,
+        ));
+    }
+    if file.schema_version == 0 {
+        file.schema_version = TASK_STORE_SCHEMA_VERSION;
+    }
+    Ok(file)
+}
+
+fn default_store_path_from_env(
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(base) = non_empty_path(xdg_data_home) {
+        return base.join("kdown").join("queue.json");
+    }
+
+    platform_default_store_path(non_empty_path(home), non_empty_path(appdata))
+}
+
+#[cfg(target_os = "macos")]
+fn platform_default_store_path(home: Option<PathBuf>, _appdata: Option<PathBuf>) -> PathBuf {
+    home.map(|home| {
+        home.join("Library")
+            .join("Application Support")
+            .join("KDown")
+            .join("queue.json")
+    })
+    .unwrap_or_else(|| PathBuf::from(".").join("kdown").join("queue.json"))
+}
+
+#[cfg(target_os = "windows")]
+fn platform_default_store_path(home: Option<PathBuf>, appdata: Option<PathBuf>) -> PathBuf {
+    appdata
+        .or_else(|| home.map(|home| home.join("AppData").join("Roaming")))
+        .map(|base| base.join("KDown").join("queue.json"))
+        .unwrap_or_else(|| PathBuf::from(".").join("kdown").join("queue.json"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn platform_default_store_path(home: Option<PathBuf>, _appdata: Option<PathBuf>) -> PathBuf {
+    let base = home
+        .map(|home| home.join(".local/share"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("kdown").join("queue.json")
+}
+
+fn legacy_default_store_path_for(path: &Path) -> Option<PathBuf> {
+    if env_path("XDG_DATA_HOME").is_some() {
+        return None;
+    }
+    let legacy_path = legacy_unix_default_store_path()?;
+    if path == legacy_path {
+        return None;
+    }
+    if path == default_store_path() {
+        Some(legacy_path)
+    } else {
+        None
+    }
+}
+
+fn legacy_unix_default_store_path() -> Option<PathBuf> {
+    env_home_path().map(|home| home.join(".local/share").join("kdown").join("queue.json"))
+}
+
+fn env_home_path() -> Option<PathBuf> {
+    env_path("HOME")
+        .or_else(|| env_path("USERPROFILE"))
+        .or_else(env_windows_home_path)
+}
+
+fn env_windows_home_path() -> Option<PathBuf> {
+    let drive = std::env::var_os("HOMEDRIVE")?;
+    let path = std::env::var_os("HOMEPATH")?;
+    Some(PathBuf::from(format!(
+        "{}{}",
+        drive.to_string_lossy(),
+        path.to_string_lossy()
+    )))
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn non_empty_path(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.filter(|path| !path.as_os_str().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    use std::ffi::OsString;
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    static STORE_ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+        LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    struct EnvVarGuard {
+        key: &'static str,
+        old_value: Option<OsString>,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let old_value = std::env::var_os(key);
+            // 作者: long
+            // 默认队列路径依赖进程环境变量；测试用临时 HOME/XDG 隔离真实用户队列，避免迁移逻辑读写本机数据。
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self { key, old_value }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let old_value = std::env::var_os(key);
+            // 作者: long
+            // XDG 显式覆盖会关闭旧路径迁移；测试迁移时必须临时移除它，才能验证 macOS 原生路径兼容旧队列。
+            unsafe {
+                std::env::remove_var(key);
+            }
+            Self { key, old_value }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // 作者: long
+            // 环境变量是进程级状态，恢复原值能避免并行测试之间互相污染默认路径。
+            unsafe {
+                if let Some(old_value) = &self.old_value {
+                    std::env::set_var(self.key, old_value);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn persists_tasks() {
+        let path = std::env::temp_dir().join(format!("kdown-store-{}.json", uuid::Uuid::new_v4()));
+        let store = TaskStore::new(&path);
+        let task = store
+            .enqueue(DownloadRequest::new("https://example.com/file.bin", "/tmp"))
+            .await
+            .unwrap();
+
+        let raw = fs::read_to_string(&path).await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["schema_version"], TASK_STORE_SCHEMA_VERSION);
+
+        assert_eq!(store.list().await.unwrap().len(), 1);
+        let updated = store
+            .set_state(&task.id, DownloadState::Paused)
+            .await
+            .unwrap();
+        assert_eq!(updated.state, DownloadState::Paused);
+        assert_eq!(
+            store.get(&task.id).await.unwrap().state,
+            DownloadState::Paused
+        );
+        store.remove(&task.id).await.unwrap();
+        assert!(store.list().await.unwrap().is_empty());
+        let _ = fs::remove_file(path).await;
+    }
+
+    #[tokio::test]
+    async fn reads_unversioned_legacy_queue_as_current_schema() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("queue.json");
+        fs::write(&path, r#"{"tasks":[]}"#).await.unwrap();
+
+        let store = TaskStore::new(&path);
+        assert!(store.list().await.unwrap().is_empty());
+        store
+            .enqueue(DownloadRequest::new(
+                "https://example.com/legacy.bin",
+                "/tmp",
+            ))
+            .await
+            .unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert_eq!(value["schema_version"], TASK_STORE_SCHEMA_VERSION);
+    }
+
+    #[tokio::test]
+    async fn removes_task_with_tombstone_and_rejects_stale_upsert() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("queue.json");
+        let store = TaskStore::new(&path);
+        let task = store
+            .enqueue(DownloadRequest::new("https://example.com/file.bin", "/tmp"))
+            .await
+            .unwrap();
+        let mut stale = task.clone();
+        stale.updated_at_ms = stale.updated_at_ms.saturating_sub(1);
+
+        store.remove(&task.id).await.unwrap();
+        assert!(store.list().await.unwrap().is_empty());
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert!(raw["deleted_task_ids"][&task.id].as_u64().is_some());
+
+        store.upsert(stale).await.unwrap();
+        assert!(store.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignores_stale_upsert_for_an_existing_newer_task() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = TaskStore::new(temp_dir.path().join("queue.json"));
+        let task = store
+            .enqueue(DownloadRequest::new("https://example.com/file.bin", "/tmp"))
+            .await
+            .unwrap();
+
+        let mut running = task.clone();
+        running.set_state(DownloadState::Running);
+        store.update(running.clone()).await.unwrap();
+
+        let mut stale = task;
+        stale.updated_at_ms = running.updated_at_ms.saturating_sub(1);
+        let returned = store.upsert(stale).await.unwrap();
+        let persisted = store.get(&running.id).await.unwrap();
+
+        assert_eq!(returned.state, DownloadState::Running);
+        assert_eq!(persisted.state, DownloadState::Running);
+        assert_eq!(persisted.updated_at_ms, running.updated_at_ms);
+    }
+
+    #[tokio::test]
+    async fn newer_upsert_clears_tombstone_for_an_explicit_recreated_task() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("queue.json");
+        let store = TaskStore::new(&path);
+        let task = store
+            .enqueue(DownloadRequest::new("https://example.com/file.bin", "/tmp"))
+            .await
+            .unwrap();
+        store.remove(&task.id).await.unwrap();
+        let mut recreated = task.clone();
+        recreated.updated_at_ms = now_ms().saturating_add(1);
+
+        store.upsert(recreated.clone()).await.unwrap();
+        assert_eq!(store.list().await.unwrap()[0].id, recreated.id);
+        let raw: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).await.unwrap()).unwrap();
+        assert!(raw["deleted_task_ids"].get(&task.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_a_future_queue_schema_without_overwriting_it() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("queue.json");
+        let raw = r#"{"schema_version":99,"tasks":[]}"#;
+        fs::write(&path, raw).await.unwrap();
+
+        let store = TaskStore::new(&path);
+        let error = store.list().await.unwrap_err();
+        assert!(matches!(
+            error,
+            TaskStoreError::UnsupportedSchemaVersion(99)
+        ));
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn atomically_replaces_existing_store_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("queue.json");
+        fs::write(&path, r#"{"tasks":[]}"#).await.unwrap();
+
+        let store = TaskStore::new(&path);
+        store
+            .enqueue(DownloadRequest::new("https://example.com/file.bin", "/tmp"))
+            .await
+            .unwrap();
+
+        let source = fs::read_to_string(&path).await.unwrap();
+        assert!(source.contains("https://example.com/file.bin"));
+        assert!(serde_json::from_str::<serde_json::Value>(&source).is_ok());
+
+        let mut entries = fs::read_dir(temp_dir.path()).await.unwrap();
+        let mut entry_count = 0;
+        while entries.next_entry().await.unwrap().is_some() {
+            entry_count += 1;
+        }
+        assert_eq!(entry_count, 2);
+        assert!(temp_dir.path().join("queue.json.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn recovers_stale_running_tasks_as_paused() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = TaskStore::new(temp_dir.path().join("queue.json"));
+        let task = store
+            .enqueue(DownloadRequest::new("https://example.com/file.bin", "/tmp"))
+            .await
+            .unwrap();
+        let mut running = task;
+        running.set_state(DownloadState::Running);
+        running.updated_at_ms = running.updated_at_ms.saturating_sub(10_000);
+        store.update(running.clone()).await.unwrap();
+
+        let recovered = store
+            .recover_stale_running(Duration::from_secs(1))
+            .await
+            .unwrap();
+        let persisted = store.get(&running.id).await.unwrap();
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(persisted.state, DownloadState::Paused);
+        assert_eq!(persisted.current_speed_bytes_per_second, 0);
+        assert!(persisted.error.unwrap().contains("任务中断"));
+    }
+
+    #[tokio::test]
+    async fn recovers_recent_running_tasks_when_process_restart_is_known() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = TaskStore::new(temp_dir.path().join("queue.json"));
+        let task = store
+            .enqueue(DownloadRequest::new("https://example.com/file.bin", "/tmp"))
+            .await
+            .unwrap();
+        let mut running = task;
+        running.set_state(DownloadState::Running);
+        running.set_progress_with_speed(64, Some(128), 32);
+        store.update(running.clone()).await.unwrap();
+
+        let recovered = store.recover_interrupted_running().await.unwrap();
+        let persisted = store.get(&running.id).await.unwrap();
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(persisted.state, DownloadState::Paused);
+        assert_eq!(persisted.downloaded_bytes, 64);
+        assert_eq!(persisted.total_bytes, Some(128));
+        assert_eq!(persisted.current_speed_bytes_per_second, 0);
+        assert!(persisted.error.unwrap().contains("任务中断"));
+    }
+
+    #[tokio::test]
+    async fn keeps_recent_running_tasks_active() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = TaskStore::new(temp_dir.path().join("queue.json"));
+        let task = store
+            .enqueue(DownloadRequest::new("https://example.com/file.bin", "/tmp"))
+            .await
+            .unwrap();
+        let mut running = task;
+        running.set_state(DownloadState::Running);
+        store.update(running.clone()).await.unwrap();
+
+        let recovered = store
+            .recover_stale_running(Duration::from_secs(60))
+            .await
+            .unwrap();
+        let persisted = store.get(&running.id).await.unwrap();
+
+        assert!(recovered.is_empty());
+        assert_eq!(persisted.state, DownloadState::Running);
+    }
+
+    #[test]
+    fn xdg_data_home_keeps_explicit_queue_override() {
+        let xdg = PathBuf::from("/tmp/kdown-xdg-test");
+        let home = PathBuf::from("/tmp/kdown-home-test");
+
+        assert_eq!(
+            default_store_path_from_env(Some(xdg.clone()), Some(home), None),
+            xdg.join("kdown").join("queue.json")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn empty_xdg_data_home_falls_back_to_macos_native_path() {
+        let home = PathBuf::from("/Users/example");
+
+        assert_eq!(
+            default_store_path_from_env(Some(PathBuf::new()), Some(home.clone()), None),
+            home.join("Library")
+                .join("Application Support")
+                .join("KDown")
+                .join("queue.json")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_default_store_path_uses_application_support() {
+        let home = PathBuf::from("/Users/example");
+
+        assert_eq!(
+            default_store_path_from_env(None, Some(home.clone()), None),
+            home.join("Library")
+                .join("Application Support")
+                .join("KDown")
+                .join("queue.json")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_default_store_reads_legacy_unix_queue_when_native_queue_is_missing() {
+        let _guard = STORE_ENV_LOCK.lock().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home = temp_dir.path().join("home");
+        let _home_guard = EnvVarGuard::set("HOME", &home);
+        let _xdg_guard = EnvVarGuard::remove("XDG_DATA_HOME");
+        let _appdata_guard = EnvVarGuard::remove("APPDATA");
+
+        let legacy_path = home.join(".local/share").join("kdown").join("queue.json");
+        let native_path = home
+            .join("Library")
+            .join("Application Support")
+            .join("KDown")
+            .join("queue.json");
+        let legacy_store = TaskStore::new(&legacy_path);
+        let legacy_task = legacy_store
+            .enqueue(DownloadRequest::new(
+                "https://example.com/legacy.bin",
+                "/tmp",
+            ))
+            .await
+            .unwrap();
+
+        let default_store = TaskStore::new(default_store_path());
+
+        let tasks = default_store.list().await.unwrap();
+        assert_eq!(default_store.path(), native_path.as_path());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, legacy_task.id);
+        assert!(!native_path.exists());
+
+        default_store
+            .enqueue(DownloadRequest::new(
+                "https://example.com/native.bin",
+                "/tmp",
+            ))
+            .await
+            .unwrap();
+
+        assert!(native_path.exists());
+        assert_eq!(default_store.list().await.unwrap().len(), 2);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_default_store_reads_legacy_unix_queue_from_userprofile() {
+        let _guard = STORE_ENV_LOCK.lock().await;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home = temp_dir.path().join("home");
+        let appdata = home.join("AppData").join("Roaming");
+        let _home_guard = EnvVarGuard::remove("HOME");
+        let _userprofile_guard = EnvVarGuard::set("USERPROFILE", &home);
+        let _xdg_guard = EnvVarGuard::remove("XDG_DATA_HOME");
+        let _appdata_guard = EnvVarGuard::remove("APPDATA");
+
+        let legacy_path = home.join(".local/share").join("kdown").join("queue.json");
+        let native_path = appdata.join("KDown").join("queue.json");
+        let legacy_store = TaskStore::new(&legacy_path);
+        let legacy_task = legacy_store
+            .enqueue(DownloadRequest::new(
+                "https://example.com/windows-legacy.bin",
+                "downloads",
+            ))
+            .await
+            .unwrap();
+
+        let default_store = TaskStore::new(default_store_path());
+
+        let tasks = default_store.list().await.unwrap();
+        assert_eq!(default_store.path(), native_path.as_path());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, legacy_task.id);
+        assert!(!native_path.exists());
+
+        // 作者: long
+        // Windows 升级后首次写入要把旧队列一起带到原生目录，否则用户会以为历史任务被清空。
+        default_store
+            .enqueue(DownloadRequest::new(
+                "https://example.com/windows-native.bin",
+                "downloads",
+            ))
+            .await
+            .unwrap();
+
+        assert!(native_path.exists());
+        assert_eq!(default_store.list().await.unwrap().len(), 2);
+    }
+}

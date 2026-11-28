@@ -1,0 +1,17 @@
+[package]
+name = "kdown-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+vendored-openssl = ["kdown-ffi/vendored-openssl"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kdown-ffi = { path = "../kdown-ffi" }
+jni.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
